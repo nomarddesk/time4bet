@@ -1,4 +1,4 @@
-"""Two independent Telegram bots. Choose one role at deployment, with distinct tokens."""
+"""Telegram bot with a public menu and user-selected sections."""
 import json
 import logging
 import os
@@ -11,6 +11,7 @@ from decimal import Decimal, InvalidOperation
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 LOG = logging.getLogger("bot")
 INTERVAL = 4 * 60 * 60
+MAX_REMINDERS = 4
 GLOSSARY = {
     "بيتكوين (BTC)": "عملة رقمية لامركزية تُنقل عبر شبكة بيتكوين.",
     "إيثريوم (ETH)": "شبكة بلوكتشين تدعم العقود الذكية والتطبيقات اللامركزية.",
@@ -61,6 +62,7 @@ class Bot:
         self.name = name
         self.db = sqlite3.connect(database)
         self.db.execute("CREATE TABLE IF NOT EXISTS subscribers(chat INTEGER PRIMARY KEY, due INTEGER NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS reminder_history(chat INTEGER PRIMARY KEY, sent INTEGER NOT NULL DEFAULT 0)")
         self.db.commit()
         self.pending_calc = set()
         self.quiz = {}
@@ -87,23 +89,34 @@ class Bot:
             data["reply_markup"] = keyboard
         return self.api("sendMessage", **data)
 
+    def public_menu(self, chat):
+        self.pending_calc.discard(chat)
+        self.quiz.pop(chat, None)
+        self.send(chat, "مرحبًا! اختر القسم الذي تريد استخدامه:\n\n"
+                  "📚 /reverse — تعليم العملات الرقمية\n"
+                  "🎬 /redirect — Time4Bets (المراهنات، للبالغين فقط)",
+                  {"keyboard": [[{"text": "/reverse"}], [{"text": "/redirect"}]], "resize_keyboard": True})
+
     def crypto_menu(self, chat):
         self.pending_calc.discard(chat)
         self.quiz.pop(chat, None)
         self.send(chat, "مرحبًا بك في عالم العملات الرقمية!\n\n"
                   "تعرّف على مفاهيم العملات الرقمية، واحسب قيم الأصول الرقمية، "
                   "واختبر معرفتك بأمان البلوكتشين.\n\nاختر إحدى الأدوات للبدء.",
-                  {"keyboard": [[{"text": x}] for x in MENU], "resize_keyboard": True})
+                  {"keyboard": [[{"text": x}] for x in MENU] + ([[{"text": "/start"}]] if self.role == "combined" else []), "resize_keyboard": True})
 
     def welcome(self, chat):
-        # This is a separate, clearly branded signup bot, not a hidden redirect.
+        self.pending_calc.discard(chat)
+        self.quiz.pop(chat, None)
         text = f"مرحبًا بك في {self.name}!\n{self.signup_url}"
         try:
             self.api("sendVideo", chat_id=chat, video=self.video, caption=text, supports_streaming=True)
         except TelegramError as exc:
             LOG.warning("Video send failed (code %s); using text.", exc.code)
             self.send(chat, text)
-        self.send(chat, "هل ترغب بتلقي رابط التسجيل كل أربع ساعات؟",
+        if self.reminders_sent(chat) >= MAX_REMINDERS:
+            return
+        self.send(chat, "هل ترغب بتلقي رابط التسجيل كل أربع ساعات؟ (أربع رسائل كحد أقصى)",
                   markup([[btn("نعم، أرسل التذكيرات", "subscribe")],
                           [btn("إيقاف التذكيرات", "unsubscribe")]]))
 
@@ -116,13 +129,20 @@ class Bot:
         q, choices, _, _ = QUESTIONS[index]
         self.send(chat, q, markup([[btn(choice, f"q:{index}:{i}")] for i, choice in enumerate(choices)]))
 
+    def reminders_sent(self, chat):
+        row = self.db.execute("SELECT sent FROM reminder_history WHERE chat=?", (chat,)).fetchone()
+        return row[0] if row else 0
+
     def set_subscription(self, chat, enabled):
         if enabled:
+            if self.reminders_sent(chat) >= MAX_REMINDERS:
+                return False
             self.db.execute("INSERT OR IGNORE INTO subscribers(chat,due) VALUES (?,?)",
                             (chat, int(time.time()) + INTERVAL))
         else:
             self.db.execute("DELETE FROM subscribers WHERE chat=?", (chat,))
         self.db.commit()
+        return True
 
     def handle(self, update):
         cb = update.get("callback_query")
@@ -133,11 +153,17 @@ class Bot:
         if cb:
             self.api("answerCallbackQuery", callback_query_id=cb["id"])
             action = cb.get("data", "")
+            if self.role in ("welcome", "combined") and action in ("subscribe", "unsubscribe"):
+                enabled = action == "subscribe"
+                success = self.set_subscription(chat, enabled)
+                if not success:
+                    self.send(chat, "لقد تلقيت جميع التذكيرات الأربع بالفعل.")
+                elif enabled:
+                    self.send(chat, "تم تفعيل التذكيرات كل أربع ساعات. أربع رسائل كحد أقصى. /stop لإيقافها.")
+                else:
+                    self.send(chat, "تم إيقاف التذكيرات.")
+                return
             if self.role == "welcome":
-                if action in ("subscribe", "unsubscribe"):
-                    enabled = action == "subscribe"
-                    self.set_subscription(chat, enabled)
-                    self.send(chat, "تم تفعيل التذكيرات كل أربع ساعات. /stop لإيقافها." if enabled else "تم إيقاف التذكيرات.")
                 return
             if action.startswith("g:"):
                 i = int(action.split(":")[1])
@@ -156,6 +182,21 @@ class Bot:
             return
         text = msg.get("text", "").strip()
         command = text.split(maxsplit=1)[0].split("@")[0] if text else ""
+        if self.role in ("welcome", "combined") and command == "/stop":
+            self.set_subscription(chat, False)
+            self.send(chat, "تم إيقاف التذكيرات.")
+            return
+        if self.role == "combined":
+            if command == "/start":
+                self.public_menu(chat)
+                return
+            if command == "/reverse":
+                self.set_subscription(chat, False)
+                self.crypto_menu(chat)
+                return
+            if command == "/redirect":
+                self.welcome(chat)
+                return
         if self.role == "welcome":
             if command == "/start":
                 self.welcome(chat)
@@ -183,17 +224,30 @@ class Bot:
             except (ValueError, InvalidOperation):
                 self.send(chat, "أدخل رقمين صالحين، مثل: 0.5 2000")
         else:
-            self.crypto_menu(chat)
+            if self.role == "combined":
+                self.public_menu(chat)
+            else:
+                self.crypto_menu(chat)
 
     def reminders(self):
-        if self.role != "welcome":
+        if self.role not in ("welcome", "combined"):
             return
         now = int(time.time())
         due = self.db.execute("SELECT chat FROM subscribers WHERE due <= ? ORDER BY due LIMIT 30", (now,)).fetchall()
         for (chat,) in due:
+            if self.reminders_sent(chat) >= MAX_REMINDERS:
+                self.set_subscription(chat, False)
+                continue
             try:
                 self.send(chat, self.signup_url)
-                next_due = int(time.time()) + INTERVAL
+                # Increment only after Telegram accepts the reminder.
+                with self.db:
+                    self.db.execute("INSERT INTO reminder_history(chat,sent) VALUES (?,1) ON CONFLICT(chat) DO UPDATE SET sent=sent+1", (chat,))
+                    if self.reminders_sent(chat) >= MAX_REMINDERS:
+                        self.db.execute("DELETE FROM subscribers WHERE chat=?", (chat,))
+                    else:
+                        self.db.execute("UPDATE subscribers SET due=? WHERE chat=?", (int(time.time())+INTERVAL,chat))
+                continue
             except TelegramError as exc:
                 if exc.code in (400, 403):
                     self.set_subscription(chat, False)
@@ -232,9 +286,9 @@ def main():
     video = os.environ.get("VIDEO_URL", "")
     signup = os.environ.get("SIGNUP_URL", "")
     name = os.environ.get("WELCOME_NAME", "")
-    if role not in ("crypto", "welcome") or not token:
-        raise SystemExit("Configure BOT_TOKEN and BOT_KIND (crypto or welcome).")
-    if role == "welcome" and not (video and signup.startswith("https://") and name):
+    if role not in ("crypto", "welcome", "combined") or not token:
+        raise SystemExit("Configure BOT_TOKEN and BOT_KIND (crypto, welcome or combined).")
+    if role in ("welcome", "combined") and not (video and signup.startswith("https://") and name):
         raise SystemExit("Configure VIDEO_URL, SIGNUP_URL (HTTPS), and WELCOME_NAME.")
     db = os.environ.get("DATABASE_PATH", f"{role}.sqlite3")
     os.makedirs(os.path.dirname(os.path.abspath(db)), exist_ok=True)
