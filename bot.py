@@ -12,6 +12,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 LOG = logging.getLogger("bot")
 INTERVAL = 4 * 60 * 60
 MAX_REMINDERS = 4
+CRYPTO_SECTION = "📚 تعليم العملات الرقمية"
+WELCOME_SECTION = "🎬 Time4Bets — المراهنات"
 GLOSSARY = {
     "بيتكوين (BTC)": "عملة رقمية لامركزية تُنقل عبر شبكة بيتكوين.",
     "إيثريوم (ETH)": "شبكة بلوكتشين تدعم العقود الذكية والتطبيقات اللامركزية.",
@@ -92,10 +94,8 @@ class Bot:
     def public_menu(self, chat):
         self.pending_calc.discard(chat)
         self.quiz.pop(chat, None)
-        self.send(chat, "مرحبًا! اختر القسم الذي تريد استخدامه:\n\n"
-                  "📚 /reverse — تعليم العملات الرقمية\n"
-                  "🎬 /redirect — Time4Bets (المراهنات، للبالغين فقط)",
-                  {"keyboard": [[{"text": "/reverse"}], [{"text": "/redirect"}]], "resize_keyboard": True})
+        self.send(chat, "مرحبًا! اختر الخدمة التي تريد استخدامها.",
+                  {"keyboard": [[{"text": CRYPTO_SECTION}], [{"text": WELCOME_SECTION}]], "resize_keyboard": True})
 
     def crypto_menu(self, chat):
         self.pending_calc.discard(chat)
@@ -105,20 +105,27 @@ class Bot:
                   "واختبر معرفتك بأمان البلوكتشين.\n\nاختر إحدى الأدوات للبدء.",
                   {"keyboard": [[{"text": x}] for x in MENU] + ([[{"text": "/start"}]] if self.role == "combined" else []), "resize_keyboard": True})
 
+    def signup_button(self):
+        return {"text": "سجّل الآن", "url": self.signup_url}
+
     def welcome(self, chat):
         self.pending_calc.discard(chat)
         self.quiz.pop(chat, None)
-        text = f"مرحبًا بك في {self.name}!\n{self.signup_url}"
+        text = f"مرحبًا بك في {self.name}!"
+        rows = [[self.signup_button()]]
+        if self.reminders_sent(chat) < MAX_REMINDERS:
+            if self.db.execute("SELECT 1 FROM subscribers WHERE chat=?", (chat,)).fetchone():
+                rows.append([btn("إيقاف التذكيرات", "unsubscribe")])
+            else:
+                remaining = MAX_REMINDERS - self.reminders_sent(chat)
+                rows.append([btn(f"تفعيل التذكيرات (كل 4 ساعات، حتى {remaining})", "subscribe")])
+        keyboard = markup(rows)
         try:
-            self.api("sendVideo", chat_id=chat, video=self.video, caption=text, supports_streaming=True)
+            self.api("sendVideo", chat_id=chat, video=self.video, caption=text,
+                     supports_streaming=True, reply_markup=keyboard)
         except TelegramError as exc:
             LOG.warning("Video send failed (code %s); using text.", exc.code)
-            self.send(chat, text)
-        if self.reminders_sent(chat) >= MAX_REMINDERS:
-            return
-        self.send(chat, "هل ترغب بتلقي رابط التسجيل كل أربع ساعات؟ (أربع رسائل كحد أقصى)",
-                  markup([[btn("نعم، أرسل التذكيرات", "subscribe")],
-                          [btn("إيقاف التذكيرات", "unsubscribe")]]))
+            self.send(chat, text, keyboard)
 
     def question(self, chat, index, score):
         if index >= len(QUESTIONS):
@@ -190,11 +197,11 @@ class Bot:
             if command == "/start":
                 self.public_menu(chat)
                 return
-            if command == "/reverse":
+            if command == "/reverse" or text == CRYPTO_SECTION:
                 self.set_subscription(chat, False)
                 self.crypto_menu(chat)
                 return
-            if command == "/redirect":
+            if command == "/redirect" or text == WELCOME_SECTION:
                 self.welcome(chat)
                 return
         if self.role == "welcome":
@@ -239,7 +246,9 @@ class Bot:
                 self.set_subscription(chat, False)
                 continue
             try:
-                self.send(chat, self.signup_url)
+                self.send(chat, "التسجيل في " + self.name,
+                          markup([[self.signup_button()],
+                                  [btn("إيقاف التذكيرات", "unsubscribe")]]))
                 # Increment only after Telegram accepts the reminder.
                 with self.db:
                     self.db.execute("INSERT INTO reminder_history(chat,sent) VALUES (?,1) ON CONFLICT(chat) DO UPDATE SET sent=sent+1", (chat,))
