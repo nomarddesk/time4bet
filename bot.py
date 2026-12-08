@@ -120,12 +120,15 @@ class Bot:
                 remaining = MAX_REMINDERS - self.reminders_sent(chat)
                 rows.append([btn(f"تفعيل التذكيرات (كل 4 ساعات، حتى {remaining})", "subscribe")])
         keyboard = markup(rows)
+        # An inline keyboard cannot remove an existing reply keyboard.
+        # Send the welcome text with ReplyKeyboardRemove before the video.
+        self.send(chat, text, {"remove_keyboard": True})
         try:
-            self.api("sendVideo", chat_id=chat, video=self.video, caption=text,
+            self.api("sendVideo", chat_id=chat, video=self.video,
                      supports_streaming=True, reply_markup=keyboard)
         except TelegramError as exc:
             LOG.warning("Video send failed (code %s); using text.", exc.code)
-            self.send(chat, text, keyboard)
+            self.send(chat, "التسجيل في " + self.name, keyboard)
 
     def question(self, chat, index, score):
         if index >= len(QUESTIONS):
