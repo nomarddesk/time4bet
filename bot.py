@@ -109,6 +109,8 @@ class Bot:
                 result = json.load(exc)
             except Exception:
                 raise TelegramError(exc.code, "Telegram HTTP error") from None
+        except urllib.error.URLError as exc:
+            raise TelegramError(0, f"Network error: {exc.reason}") from None
         if not result.get("ok"):
             raise TelegramError(result.get("error_code", 0), result.get("description", ""), result.get("parameters"))
         return result["result"]
@@ -135,15 +137,18 @@ class Bot:
     def welcome(self, chat):
         self.pending_calc.discard(chat)
         self.quiz.pop(chat, None)
-        text = f"مرحبًا بك في {self.name}!"
-        rows = [[self.signup_button()]]
+        
+        # Automatically subscribe the user if they haven't reached the 4-reminder limit
         if self.reminders_sent(chat) < MAX_REMINDERS:
-            if self.db.execute("SELECT 1 FROM subscribers WHERE chat=?", (chat,)).fetchone():
-                rows.append([btn("إيقاف التذكيرات", "unsubscribe")])
-            else:
-                remaining = MAX_REMINDERS - self.reminders_sent(chat)
-                rows.append([btn(f"تفعيل التذكيرات (كل 4 ساعات، حتى {remaining})", "subscribe")])
-        keyboard = markup(rows)
+            self.set_subscription(chat, True)
+
+        text = f"مرحبًا بك في {self.name}!"
+        if self.reminders_sent(chat) < MAX_REMINDERS:
+            text += "\n\n🔔 التذكيرات نشطة الآن وستُرسل كل 4 ساعات (بحد أقصى 4 رسائل). أرسل /stop لإيقافها."
+
+        # Only the signup button is sent now
+        keyboard = markup([[self.signup_button()]])
+        
         # An inline keyboard cannot remove an existing reply keyboard.
         # Send the welcome text with ReplyKeyboardRemove before the video.
         self.send(chat, text, {"remove_keyboard": True})
@@ -195,15 +200,7 @@ class Bot:
         if cb:
             self.api("answerCallbackQuery", callback_query_id=cb["id"])
             action = cb.get("data", "")
-            if action in ("subscribe", "unsubscribe"):
-                enabled = action == "subscribe"
-                if not self.set_subscription(chat, enabled):
-                    self.send(chat, "لقد تلقيت جميع التذكيرات الأربع بالفعل.")
-                elif enabled:
-                    self.send(chat, "تم تفعيل التذكيرات كل أربع ساعات. أربع رسائل كحد أقصى. /stop لإيقافها.")
-                else:
-                    self.send(chat, "تم إيقاف التذكيرات.")
-                return
+            
             if mode != MODE_CRYPTO:
                 return
             if action.startswith("g:"):
@@ -249,6 +246,7 @@ class Bot:
                 self.send(chat, f"الوضع الحالي: {label}")
             return
 
+        # Anyone can stop reminders
         if command == "/stop":
             self.set_subscription(chat, False)
             self.send(chat, "تم إيقاف التذكيرات.")
@@ -263,7 +261,6 @@ class Bot:
 
         if mode == MODE_CRYPTO:
             self.handle_crypto_text(chat, text)
-        # In welcome mode, non-command text is ignored (user should use the buttons).
 
     def handle_crypto_text(self, chat, text):
         if text == MENU[0]:
@@ -299,9 +296,9 @@ class Bot:
                 self.set_subscription(chat, False)
                 continue
             try:
-                self.send(chat, "التسجيل في " + self.name,
-                          markup([[self.signup_button()],
-                                  [btn("إيقاف التذكيرات", "unsubscribe")]]))
+                # Only the signup button is sent, no unsubscribe inline button
+                self.send(chat, "التسجيل في " + self.name, markup([[self.signup_button()]]))
+                
                 # Increment only after Telegram accepts the reminder.
                 with self.db:
                     self.db.execute(
@@ -327,7 +324,24 @@ class Bot:
 
     def run(self):
         offset = None
-        self.api("deleteWebhook", drop_pending_updates=False)
+        
+        # Handle Unauthorized errors gracefully at startup
+        while True:
+            try:
+                self.api("deleteWebhook", drop_pending_updates=False)
+                break
+            except TelegramError as exc:
+                if exc.code == 401:
+                    LOG.error("❌ Telegram API returned 401 Unauthorized.")
+                    LOG.error("The BOT_TOKEN is invalid, expired, or has extra spaces. Please check your environment variables.")
+                    raise SystemExit(1)
+                LOG.warning("Failed to delete webhook (Error %s). Retrying in 5s...", exc.code)
+                time.sleep(5)
+            except (OSError, TimeoutError):
+                LOG.warning("Network error at startup. Retrying in 5s...")
+                time.sleep(5)
+
+        # Main polling loop
         while True:
             try:
                 params = {"timeout": 20, "allowed_updates": ["message", "callback_query"]}
@@ -349,24 +363,40 @@ class Bot:
 
 
 def main():
-    seed_mode = os.environ.get("BOT_KIND", "crypto").strip().lower()
     token = os.environ.get("BOT_TOKEN", "").strip()
+    seed_raw = os.environ.get("BOT_KIND", "").strip().lower()
     admin_raw = os.environ.get("ADMIN_ID", "").strip()
     admin_id = int(admin_raw) if admin_raw.isdigit() else None
     video = os.environ.get("VIDEO_URL", "").strip()
     signup = os.environ.get("SIGNUP_URL", "").strip()
     name = os.environ.get("WELCOME_NAME", "").strip()
 
-    if seed_mode not in (MODE_CRYPTO, MODE_WELCOME) or not token:
-        raise SystemExit("Configure BOT_TOKEN and BOT_KIND ('crypto' or 'welcome').")
+    seed_mode = MODE_CRYPTO
+    if seed_raw in ("", MODE_CRYPTO):
+        pass
+    elif seed_raw == "combined":
+        LOG.warning("BOT_KIND=combined is no longer supported; seeding mode as 'crypto'. "
+                    "Use /reverse and /redirect to switch at runtime.")
+    elif seed_raw == MODE_WELCOME:
+        seed_mode = MODE_WELCOME
+    else:
+        raise SystemExit(f"BOT_KIND={seed_raw!r} is not valid. Set it to 'crypto' or 'welcome', "
+                         f"or leave it unset (defaults to 'crypto').")
+
+    if not token:
+        raise SystemExit("BOT_TOKEN is missing or empty.")
 
     welcome_configured = bool(video and signup.startswith("https://") and name)
     if seed_mode == MODE_WELCOME and not welcome_configured:
         raise SystemExit("Welcome mode requires VIDEO_URL, SIGNUP_URL (HTTPS), and WELCOME_NAME.")
     if not welcome_configured:
-        LOG.warning("VIDEO_URL / SIGNUP_URL / WELCOME_NAME not fully configured; /redirect will fail at runtime.")
+        LOG.warning("VIDEO_URL / SIGNUP_URL / WELCOME_NAME not fully configured; "
+                    "/redirect will fail at runtime until they are set.")
     if admin_id is None:
         LOG.warning("ADMIN_ID not set; /reverse and /redirect will be ignored.")
+
+    LOG.info("Starting: seed_mode=%s admin_id=%s welcome_configured=%s",
+             seed_mode, admin_id, welcome_configured)
 
     db = os.environ.get("DATABASE_PATH", "bot.sqlite3")
     os.makedirs(os.path.dirname(os.path.abspath(db)), exist_ok=True)
