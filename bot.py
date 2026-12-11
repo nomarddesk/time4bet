@@ -165,19 +165,22 @@ async def send_new(bot, user_id, text, reply_markup=None, photo_url=None):
     try:
         if photo_url:
             try:
+                # If text is None, it sends the photo without a caption
                 msg = await bot.send_photo(user_id, photo_url, caption=text, parse_mode="HTML", reply_markup=reply_markup)
             except TelegramError as e:
                 log.warning(f"Photo failed to send to {user_id}, falling back to text. Error: {e}")
-                msg = await bot.send_message(user_id, text, parse_mode="HTML", reply_markup=reply_markup)
+                if text:
+                    msg = await bot.send_message(user_id, text, parse_mode="HTML", reply_markup=reply_markup)
         else:
             msg = await bot.send_message(user_id, text, parse_mode="HTML", reply_markup=reply_markup)
     except TelegramError as e:
         log.warning(f"Message completely failed to {user_id}: {e}")
         return None
 
-    set_user(user_id, last_msg_id=msg.message_id)
-    if old_id:
-        asyncio.create_task(_delete_later(bot, user_id, old_id))
+    if msg:
+        set_user(user_id, last_msg_id=msg.message_id)
+        if old_id:
+            asyncio.create_task(_delete_later(bot, user_id, old_id))
     return msg
 
 def packages_kb(lang):
@@ -229,8 +232,18 @@ async def cb_pkg(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def _send_reminder(bot, u, idx):
     t = TEXTS[u["lang"]]
     title = t["reminders"][idx]
-    text = f"📢 <b>{title}</b>\n\n{t['result_line']}\n\n" + t["reminder_footer"].format(ADMIN=ADMIN_USERNAME)
-    await send_new(bot, u["user_id"], text, photo_url=RESULTS_URLS[idx])
+    result_text = f"{t['result_line']}\n\n" + t["reminder_footer"].format(ADMIN=ADMIN_USERNAME)
+    
+    # 1. Send the title text
+    await send_new(bot, u["user_id"], f"📢 <b>{title}</b>")
+    await asyncio.sleep(1.5) # Small delay to feel like human typing
+    
+    # 2. Send the subtitle and footer
+    await send_new(bot, u["user_id"], result_text)
+    await asyncio.sleep(1.5)
+    
+    # 3. Send the image (with no caption)
+    await send_new(bot, u["user_id"], None, photo_url=RESULTS_URLS[idx])
 
 async def job_reminders(context: ContextTypes.DEFAULT_TYPE):
     for u in active_trial_users():
@@ -239,7 +252,7 @@ async def job_reminders(context: ContextTypes.DEFAULT_TYPE):
         idx = u["reminder_index"] % len(TEXTS["en"]["reminders"])
         await _send_reminder(context.bot, u, idx)
         set_user(u["user_id"], reminder_index=idx + 1)
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.5)
 
 async def _kick_from_channel(bot, user_id):
     if not FREE_CHANNEL_ID: return
@@ -298,7 +311,7 @@ async def cmd_testremind(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u = ensure_user(update.effective_user.id)
     for i in range(len(TEXTS["en"]["reminders"])):
         await _send_reminder(context.bot, u, i)
-        await asyncio.sleep(2)
+        await asyncio.sleep(3)
     await update.message.reply_text("✅ Test reminders sent.")
 
 async def cmd_testrotation(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -308,9 +321,7 @@ async def cmd_testrotation(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🔄 Testing the exact 4-hour rotation (with images)...")
     
     for i in range(len(TEXTS["en"]["reminders"])):
-        # We call the exact function the background job uses
         await _send_reminder(context.bot, u, i)
-        # Wait 4 seconds so you can see the 5-second auto-delete working
         await asyncio.sleep(4) 
         
     await update.message.reply_text("✅ Rotation test complete.")
