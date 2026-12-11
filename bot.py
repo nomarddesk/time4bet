@@ -53,7 +53,9 @@ TEXTS = {
     "en": {
         "choose_lang": "Please choose your language / يرجى اختيار اللغة",
         "intro_messages": [
-            "hi, hello, are you here with me? 👋",
+            "hi",
+            "hello",
+            "are you here with me? 👋",
             "We give you free signals every day for 5 days.",
             "From the profit you make, use it to buy our VIP package ($30).",
             "Ready? You can turn $5 into $879 in just 30 days! 🚀"
@@ -90,7 +92,9 @@ TEXTS = {
     "ar": {
         "choose_lang": "يرجى اختيار اللغة / Please choose your language",
         "intro_messages": [
-            "مرحباً، هل أنت معي؟ 👋",
+            "مرحباً",
+            "أهلاً",
+            "هل أنت معي؟ 👋",
             "نعطيك إشارات مجانية كل يوم لمدة 5 أيام.",
             "من الأرباح التي تحققها، استخدمها لشراء باقة VIP الخاصة بنا (30$).",
             "مستعد؟ يمكنك تحويل 5$ إلى 879$ في 30 يوم فقط! 🚀"
