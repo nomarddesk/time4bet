@@ -1,407 +1,370 @@
-"""Telegram bot with a global mode, switchable only by an admin."""
-import json
-import logging
 import os
+import logging
 import sqlite3
-import time
-import urllib.request
-import urllib.error
-from decimal import Decimal, InvalidOperation
+import asyncio
+from contextlib import contextmanager
+from datetime import datetime, timezone, timedelta
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes,
+)
+from telegram.error import TelegramError
+
+# ============================ CONFIG ============================
+BOT_TOKEN         = os.getenv("BOT_TOKEN", "PASTE_YOUR_BOT_TOKEN_HERE")
+ADMIN_USERNAME    = "Ala_Trading_Support"
+ADMIN_IDS         = {123456789}                      # your numeric Telegram ID
+FREE_CHANNEL_LINK = "https://t.me/+PQ4JcxcKXBIwMGE0"
+FREE_CHANNEL_ID   = -1001234567890                   # numeric ID of your free channel
+DB_PATH           = "bot.db"
+RESULTS_DIR       = "results"                        # put 1.jpg ... 6.jpg here
+AUTO_DELETE_SEC   = 5
+FREE_DAYS         = 5
+REMINDER_HOURS    = 4
+# ================================================================
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-LOG = logging.getLogger("bot")
+log = logging.getLogger(__name__)
 
-INTERVAL = 4 * 60 * 60
-MAX_REMINDERS = 4
-MODE_CRYPTO = "crypto"
-MODE_WELCOME = "welcome"
-
-GLOSSARY = {
-    "بيتكوين (BTC)": "عملة رقمية لامركزية تُنقل عبر شبكة بيتكوين.",
-    "إيثريوم (ETH)": "شبكة بلوكتشين تدعم العقود الذكية والتطبيقات اللامركزية.",
-    "البلوكتشين": "سجل موزّع تُسجّل فيه المعاملات ضمن كتل مترابطة.",
-    "المحفظة": "أداة لإدارة المفاتيح التي تتيح الوصول إلى الأصول الرقمية.",
-    "المفتاح الخاص": "معلومة سرية تُستخدم لتوقيع المعاملات. لا تشاركها مع أحد.",
-    "العملة المستقرة": "أصل رقمي يسعى إلى تتبع قيمة أصل مرجعي، وقد يفقد ارتباطه به.",
-    "رسوم الشبكة": "تكلفة معالجة معاملة على شبكة بلوكتشين.",
-    "العقد الذكي": "برنامج يُنفّذ وفق قواعد محددة على شبكة بلوكتشين.",
+# --------------------------- TEXTS -----------------------------
+TEXTS = {
+    "en": {
+        "choose_lang": "Please choose your language / يرجى اختيار اللغة",
+        "welcome": "🚀 <b>Turn your $5 into $879 in just 30 days with our signals!</b>",
+        "packages": ("📌 <b>Please note:</b> our FREE signals are only for <b>5 days</b>, "
+                     "while our VIP is for <b>30 days</b>.\n\nSelect a package 👇"),
+        "btn_vip": "💳 ($30) Sign me up for VIP",
+        "btn_free": "📊 Let's use the free signal results for now",
+        "free": ("✅ Here is your free signals channel:\n{FREE_CHANNEL_LINK}\n\n"
+                 "⏳ Your free access lasts <b>5 days</b> only. Contact @{ADMIN} to upgrade "
+                 "to VIP before it expires."),
+        "vip": ("✅ Great choice!\n\nMessage our admin @{ADMIN} with this exact text:\n\n"
+                "<i>“hello, i want to buy the vip so i can become debt free”</i>\n\n"
+                "Your VIP will be activated right after payment."),
+        "warn3": ("⚠️ <b>Warning:</b> 3 of your 5 free days are gone — only <b>2 days</b> left!\n\n"
+                  "Contact @{ADMIN} now to upgrade to VIP and keep receiving signals."),
+        "warn4": ("⚠️ <b>Final warning:</b> only <b>1 day</b> left of your free access!\n\n"
+                  "Contact @{ADMIN} now to upgrade to VIP."),
+        "expired": ("❌ Your 5-day free access has ended and you are being removed from the channel.\n\n"
+                    "To keep receiving signals, contact @{ADMIN} to buy VIP."),
+        "reminders": [
+            "How I Turned My Life Around With One Click",
+            "The Only Technical Analysis Channel You Will Ever Need...",
+            "Trading is hard until you apply these 2 concepts",
+            "If you have small Capital, then use this Strategy to raise ur Account",
+            "The only 5 trading setups you'll ever need",
+            "The moment i decided to focus ONLY on One Candle, EVERYTHING clicked",
+        ],
+        "result_line": "📈 A past result from our signals 👇",
+        "reminder_footer": "💬 Contact @{ADMIN} to buy VIP before your 5-day free access expires.",
+        "btn_join": "📢 Join free signals channel",
+        "btn_admin": "💬 Message admin",
+    },
+    "ar": {
+        "choose_lang": "يرجى اختيار اللغة / Please choose your language",
+        "welcome": "🚀 <b>حوّل 5$ إلى 879$ خلال 30 يوم فقط بإشاراتنا!</b>",
+        "packages": ("📌 <b>ملاحظة:</b> إشاراتنا المجانية لمدة <b>5 أيام</b> فقط، "
+                     "أما VIP فلمدة <b>30 يومًا</b>.\n\nاختر الباقة 👇"),
+        "btn_vip": "💳 (30$) اشترك في VIP",
+        "btn_free": "📊 سأستخدم نتائج الإشارات المجانية حاليًا",
+        "free": ("✅ هذا رابط قناة الإشارات المجانية:\n{FREE_CHANNEL_LINK}\n\n"
+                 "⏳ وصولك المجاني لمدة <b>5 أيام</b> فقط. راسل @{ADMIN} للترقية إلى VIP "
+                 "قبل انتهاء المدة."),
+        "vip": ("✅ اختيار ممتاز!\n\nراسل الأدمن @{ADMIN} بهذه الرسالة بالضبط:\n\n"
+                "<i>«hello, i want to buy the vip so i can become debt free»</i>\n\n"
+                "سيتم تفعيل VIP مباشرة بعد الدفع."),
+        "warn3": ("⚠️ <b>تحذير:</b> مضى 3 أيام من أصل 5 أيام مجانية — بقي <b>يومان</b> فقط!\n\n"
+                  "راسل @{ADMIN} الآن للترقية إلى VIP ومتابعة استلام الإشارات."),
+        "warn4": ("⚠️ <b>تحذير أخير:</b> بقي <b>يوم واحد</b> فقط على انتهاء وصولك المجاني!\n\n"
+                  "راسل @{ADMIN} الآن للترقية إلى VIP."),
+        "expired": ("❌ انتهى وصولك المجاني (5 أيام) وسيتم إزالتك من القناة.\n\n"
+                    "لمتابعة استلام الإشارات راسل @{ADMIN} للاشتراك في VIP."),
+        "reminders": [
+            "كيف غيّرت حياتي بنقرة واحدة",
+            "قناة التحليل الفني الوحيدة التي ستحتاجها...",
+            "التداول صعب حتى تطبق هذين المفهومين",
+            "إذا كان رأس مالك صغيرًا، استخدم هذه الاستراتيجية لتنمية حسابك",
+            "أفضل 5 نماذج تداول ستحتاجها فقط",
+            "عندما قررت التركيز على شمعة واحدة فقط، انطلق كل شيء",
+        ],
+        "result_line": "📈 نتيجة من نتائجنا السابقة 👇",
+        "reminder_footer": "💬 راسل @{ADMIN} لشراء VIP قبل انتهاء الـ5 أيام المجانية.",
+        "btn_join": "📢 انضم لقناة الإشارات المجانية",
+        "btn_admin": "💬 راسل الأدمن",
+    },
 }
-QUESTIONS = [
-    ("هل ينبغي مشاركة العبارة السرية لمحفظتك؟", ["نعم", "لا"], 1,
-     "العبارة السرية تمنح حاملها إمكانية التحكم في المحفظة."),
-    ("كيف تتحقق من عنوان التحويل؟", ["أراجعه قبل الإرسال", "أرسل دون مراجعة"], 0,
-     "راجع العنوان والشبكة قبل تأكيد أي تحويل."),
-    ("ما التصرف الأفضل تجاه رابط مجهول يطلب مفتاحك الخاص؟", ["أفتحه وأشارك المفتاح", "أتجنبه ولا أشارك المفتاح"], 1,
-     "لا تدخل مفتاحك الخاص في موقع أو تطبيق غير موثوق."),
-]
-MENU = ["📚 قاموس العملات الرقمية", "🧮 حاسبة العملات الرقمية", "🛡 اختبار أمان العملات الرقمية"]
 
+# ---------------------------- DB -------------------------------
+@contextmanager
+def db():
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    try:
+        yield con
+        con.commit()
+    finally:
+        con.close()
 
-def markup(rows):
-    return {"inline_keyboard": rows}
+def init_db():
+    with db() as con:
+        con.execute("""CREATE TABLE IF NOT EXISTS users(
+            user_id        INTEGER PRIMARY KEY,
+            lang           TEXT    DEFAULT 'en',
+            joined_at      TEXT,
+            status         TEXT    DEFAULT 'free',   -- free | vip | expired
+            trial_started  INTEGER DEFAULT 0,
+            warn_stage     INTEGER DEFAULT 0,
+            reminder_index INTEGER DEFAULT 0,
+            last_msg_id    INTEGER
+        )""")
 
+def get_user(user_id):
+    with db() as con:
+        row = con.execute("SELECT * FROM users WHERE user_id=?", (user_id,)).fetchone()
+    return dict(row) if row else None
 
-def btn(label, data):
-    return {"text": label, "callback_data": data}
+def ensure_user(user_id):
+    u = get_user(user_id)
+    if not u:
+        with db() as con:
+            con.execute("INSERT INTO users(user_id, joined_at) VALUES(?,?)",
+                        (user_id, datetime.now(timezone.utc).isoformat()))
+        u = get_user(user_id)
+    return u
 
+def set_user(user_id, **fields):
+    if not fields:
+        return
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with db() as con:
+        con.execute(f"UPDATE users SET {cols} WHERE user_id=?",
+                    (*fields.values(), user_id))
 
-def format_conversion(text):
-    parts = text.replace(",", "").split()
-    if len(parts) != 2:
-        raise ValueError
-    amount, rate = map(Decimal, parts)
-    if not amount.is_finite() or not rate.is_finite() or amount < 0 or rate < 0:
-        raise ValueError
-    return format(amount * rate, "f")
+def active_trial_users():
+    with db() as con:
+        rows = con.execute("SELECT * FROM users WHERE status='free' AND trial_started=1").fetchall()
+    return [dict(r) for r in rows]
 
-
-class TelegramError(RuntimeError):
-    def __init__(self, code, description, parameters=None):
-        super().__init__(description)
-        self.code = code
-        self.parameters = parameters or {}
-
-
-class Bot:
-    def __init__(self, token, default_mode, admin_id, database, video="", signup_url="", name=""):
-        self.token = token
-        self.default_mode = default_mode
-        self.admin_id = admin_id
-        self.video = video
-        self.signup_url = signup_url
-        self.name = name
-        self.db = sqlite3.connect(database)
-        self.db.execute("CREATE TABLE IF NOT EXISTS subscribers(chat INTEGER PRIMARY KEY, due INTEGER NOT NULL)")
-        self.db.execute("CREATE TABLE IF NOT EXISTS reminder_history(chat INTEGER PRIMARY KEY, sent INTEGER NOT NULL DEFAULT 0)")
-        self.db.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        self.db.commit()
-        self.pending_calc = set()
-        self.quiz = {}
-
-    # ---------- persistent global mode ----------
-
-    def get_mode(self):
-        row = self.db.execute("SELECT value FROM settings WHERE key='mode'").fetchone()
-        return row[0] if row else self.default_mode
-
-    def set_mode(self, mode):
-        with self.db:
-            self.db.execute(
-                "INSERT INTO settings(key,value) VALUES('mode',?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (mode,),
-            )
-
-    def is_admin(self, user_id):
-        return self.admin_id is not None and user_id == self.admin_id
-
-    # ---------- Telegram API ----------
-
-    def api(self, method, **data):
-        req = urllib.request.Request(
-            "https://api.telegram.org/bot" + self.token + "/" + method,
-            data=json.dumps(data).encode(), headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=45) as response:
-                result = json.load(response)
-        except urllib.error.HTTPError as exc:
-            try:
-                result = json.load(exc)
-            except Exception:
-                raise TelegramError(exc.code, "Telegram HTTP error") from None
-        except urllib.error.URLError as exc:
-            raise TelegramError(0, f"Network error: {exc.reason}") from None
-        if not result.get("ok"):
-            raise TelegramError(result.get("error_code", 0), result.get("description", ""), result.get("parameters"))
-        return result["result"]
-
-    def send(self, chat, text, keyboard=None):
-        data = {"chat_id": chat, "text": text}
-        if keyboard:
-            data["reply_markup"] = keyboard
-        return self.api("sendMessage", **data)
-
-    # ---------- screens ----------
-
-    def crypto_menu(self, chat):
-        self.pending_calc.discard(chat)
-        self.quiz.pop(chat, None)
-        self.send(chat, "مرحبًا بك في عالم العملات الرقمية!\n\n"
-                  "تعرّف على مفاهيم العملات الرقمية، واحسب قيم الأصول الرقمية، "
-                  "واختبر معرفتك بأمان البلوكتشين.\n\nاختر إحدى الأدوات للبدء.",
-                  {"keyboard": [[{"text": x}] for x in MENU], "resize_keyboard": True})
-
-    def signup_button(self):
-        return {"text": "سجّل الآن", "url": self.signup_url}
-
-    def welcome(self, chat):
-        self.pending_calc.discard(chat)
-        self.quiz.pop(chat, None)
-        
-        # Automatically subscribe the user if they haven't reached the 4-reminder limit
-        if self.reminders_sent(chat) < MAX_REMINDERS:
-            self.set_subscription(chat, True)
-
-        text = f"مرحبًا بك في {self.name}!"
-        if self.reminders_sent(chat) < MAX_REMINDERS:
-            text += "\n\n🔔 التذكيرات نشطة الآن وستُرسل كل 4 ساعات (بحد أقصى 4 رسائل). أرسل /stop لإيقافها."
-
-        # Only the signup button is sent now
-        keyboard = markup([[self.signup_button()]])
-        
-        # An inline keyboard cannot remove an existing reply keyboard.
-        # Send the welcome text with ReplyKeyboardRemove before the video.
-        self.send(chat, text, {"remove_keyboard": True})
-        try:
-            self.api("sendVideo", chat_id=chat, video=self.video,
-                     supports_streaming=True, reply_markup=keyboard)
-        except TelegramError as exc:
-            LOG.warning("Video send failed (code %s); using text.", exc.code)
-            self.send(chat, "التسجيل في " + self.name, keyboard)
-
-    def question(self, chat, index, score):
-        if index >= len(QUESTIONS):
-            self.quiz.pop(chat, None)
-            self.send(chat, f"النتيجة: {score} من {len(QUESTIONS)}")
-            return
-        self.quiz[chat] = (index, score)
-        q, choices, _, _ = QUESTIONS[index]
-        self.send(chat, q, markup([[btn(choice, f"q:{index}:{i}")] for i, choice in enumerate(choices)]))
-
-    # ---------- subscriptions ----------
-
-    def reminders_sent(self, chat):
-        row = self.db.execute("SELECT sent FROM reminder_history WHERE chat=?", (chat,)).fetchone()
-        return row[0] if row else 0
-
-    def set_subscription(self, chat, enabled):
-        if enabled:
-            if self.reminders_sent(chat) >= MAX_REMINDERS:
-                return False
-            self.db.execute("INSERT OR IGNORE INTO subscribers(chat,due) VALUES (?,?)",
-                            (chat, int(time.time()) + INTERVAL))
-        else:
-            self.db.execute("DELETE FROM subscribers WHERE chat=?", (chat,))
-        self.db.commit()
-        return True
-
-    # ---------- update routing ----------
-
-    def handle(self, update):
-        cb = update.get("callback_query")
-        msg = update.get("message") or (cb or {}).get("message")
-        if not msg or msg.get("chat", {}).get("type") != "private":
-            return
-        chat = msg["chat"]["id"]
-        user = (cb or {}).get("from") or msg.get("from") or {}
-        user_id = user.get("id")
-        mode = self.get_mode()
-
-        if cb:
-            self.api("answerCallbackQuery", callback_query_id=cb["id"])
-            action = cb.get("data", "")
-            
-            if mode != MODE_CRYPTO:
-                return
-            if action.startswith("g:"):
-                try:
-                    i = int(action.split(":", 1)[1])
-                except ValueError:
-                    return
-                words = list(GLOSSARY)
-                if 0 <= i < len(words):
-                    self.send(chat, words[i] + "\n\n" + GLOSSARY[words[i]])
-            elif action.startswith("q:"):
-                try:
-                    _, i, answer = action.split(":")
-                    i, answer = int(i), int(answer)
-                except ValueError:
-                    return
-                state = self.quiz.get(chat)
-                if state and state[0] == i and 0 <= i < len(QUESTIONS) and 0 <= answer < len(QUESTIONS[i][1]):
-                    _, _, correct, explanation = QUESTIONS[i]
-                    self.quiz.pop(chat, None)
-                    self.send(chat, ("إجابة صحيحة! " if answer == correct else "إجابة غير صحيحة. ") + explanation)
-                    self.question(chat, i + 1, state[1] + int(answer == correct))
-            return
-
-        text = msg.get("text", "").strip()
-        command = text.split(maxsplit=1)[0].split("@")[0] if text else ""
-
-        # Admin-only global mode control
-        if command in ("/reverse", "/redirect", "/mode"):
-            if not self.is_admin(user_id):
-                LOG.warning("Unauthorized attempt: %s from %s", command, user_id)
-                return
-            if command == "/reverse":
-                self.set_mode(MODE_CRYPTO)
-                self.send(chat, "✅ تم تحويل البوت إلى وضع تعليم العملات الرقمية.\n"
-                                "المستخدمون الذين يرسلون /start سيرون أدوات العملات الرقمية.")
-            elif command == "/redirect":
-                self.set_mode(MODE_WELCOME)
-                self.send(chat, "✅ تم تحويل البوت إلى وضع Time4Bets.\n"
-                                "المستخدمون الذين يرسلون /start سيرون فيديو التسجيل وزر التسجيل.")
-            else:
-                label = "تعليم العملات الرقمية" if mode == MODE_CRYPTO else "Time4Bets"
-                self.send(chat, f"الوضع الحالي: {label}")
-            return
-
-        # Anyone can stop reminders
-        if command == "/stop":
-            self.set_subscription(chat, False)
-            self.send(chat, "تم إيقاف التذكيرات.")
-            return
-
-        if command in ("/start", "/menu"):
-            if mode == MODE_CRYPTO:
-                self.crypto_menu(chat)
-            elif command == "/start":
-                self.welcome(chat)
-            return
-
-        if mode == MODE_CRYPTO:
-            self.handle_crypto_text(chat, text)
-
-    def handle_crypto_text(self, chat, text):
-        if text == MENU[0]:
-            self.pending_calc.discard(chat)
-            self.quiz.pop(chat, None)
-            self.send(chat, "اختر المصطلح:",
-                      markup([[btn(word, f"g:{i}")] for i, word in enumerate(GLOSSARY)]))
-        elif text == MENU[1]:
-            self.quiz.pop(chat, None)
-            self.pending_calc.add(chat)
-            self.send(chat, "أرسل الكمية ثم سعر الوحدة بعملة تريدها، مفصولين بمسافة.\n"
-                            "مثال: 0.5 2000\nالناتج: 1000.\n"
-                            "السعر يُدخل يدويًا وليس سعرًا مباشرًا.")
-        elif text == MENU[2]:
-            self.pending_calc.discard(chat)
-            self.question(chat, 0, 0)
-        elif chat in self.pending_calc:
-            try:
-                self.send(chat, "القيمة الإجمالية: " + format_conversion(text))
-                self.pending_calc.discard(chat)
-            except (ValueError, InvalidOperation):
-                self.send(chat, "أدخل رقمين صالحين، مثل: 0.5 2000")
-        else:
-            self.crypto_menu(chat)
-
-    # ---------- background reminders ----------
-
-    def reminders(self):
-        now = int(time.time())
-        due = self.db.execute("SELECT chat FROM subscribers WHERE due <= ? ORDER BY due LIMIT 30", (now,)).fetchall()
-        for (chat,) in due:
-            if self.reminders_sent(chat) >= MAX_REMINDERS:
-                self.set_subscription(chat, False)
-                continue
-            try:
-                # Only the signup button is sent, no unsubscribe inline button
-                self.send(chat, "التسجيل في " + self.name, markup([[self.signup_button()]]))
-                
-                # Increment only after Telegram accepts the reminder.
-                with self.db:
-                    self.db.execute(
-                        "INSERT INTO reminder_history(chat,sent) VALUES (?,1) "
-                        "ON CONFLICT(chat) DO UPDATE SET sent=sent+1", (chat,))
-                    if self.reminders_sent(chat) >= MAX_REMINDERS:
-                        self.db.execute("DELETE FROM subscribers WHERE chat=?", (chat,))
-                    else:
-                        self.db.execute("UPDATE subscribers SET due=? WHERE chat=?",
-                                        (int(time.time()) + INTERVAL, chat))
-                continue
-            except TelegramError as exc:
-                if exc.code in (400, 403):
-                    self.set_subscription(chat, False)
-                    continue
-                next_due = int(time.time()) + max(60, exc.parameters.get("retry_after", 0))
-            except (OSError, TimeoutError):
-                next_due = int(time.time()) + 60
-            self.db.execute("UPDATE subscribers SET due=? WHERE chat=?", (next_due, chat))
-            self.db.commit()
-
-    # ---------- main loop ----------
-
-    def run(self):
-        offset = None
-        
-        # Handle Unauthorized errors gracefully at startup
-        while True:
-            try:
-                self.api("deleteWebhook", drop_pending_updates=False)
-                break
-            except TelegramError as exc:
-                if exc.code == 401:
-                    LOG.error("❌ Telegram API returned 401 Unauthorized.")
-                    LOG.error("The BOT_TOKEN is invalid, expired, or has extra spaces. Please check your environment variables.")
-                    raise SystemExit(1)
-                LOG.warning("Failed to delete webhook (Error %s). Retrying in 5s...", exc.code)
-                time.sleep(5)
-            except (OSError, TimeoutError):
-                LOG.warning("Network error at startup. Retrying in 5s...")
-                time.sleep(5)
-
-        # Main polling loop
-        while True:
-            try:
-                params = {"timeout": 20, "allowed_updates": ["message", "callback_query"]}
-                if offset is not None:
-                    params["offset"] = offset
-                for update in self.api("getUpdates", **params):
-                    try:
-                        self.handle(update)
-                    except Exception as exc:
-                        LOG.warning("Update failed: %s", type(exc).__name__)
-                    offset = update["update_id"] + 1
-                self.reminders()
-            except TelegramError as exc:
-                LOG.warning("Telegram error %s", exc.code)
-                time.sleep(max(5, exc.parameters.get("retry_after", 0)))
-            except (OSError, TimeoutError, ValueError):
-                LOG.warning("Connection interrupted; retrying.")
-                time.sleep(5)
-
-
-def main():
-    token = os.environ.get("BOT_TOKEN", "").strip()
-    seed_raw = os.environ.get("BOT_KIND", "").strip().lower()
-    admin_raw = os.environ.get("ADMIN_ID", "").strip()
-    admin_id = int(admin_raw) if admin_raw.isdigit() else None
-    video = os.environ.get("VIDEO_URL", "").strip()
-    signup = os.environ.get("SIGNUP_URL", "").strip()
-    name = os.environ.get("WELCOME_NAME", "").strip()
-
-    seed_mode = MODE_CRYPTO
-    if seed_raw in ("", MODE_CRYPTO):
+# ------------------ message replace / auto-delete --------------
+async def _delete_later(bot, chat_id, message_id, delay=AUTO_DELETE_SEC):
+    await asyncio.sleep(delay)
+    try:
+        await bot.delete_message(chat_id, message_id)
+    except TelegramError:
         pass
-    elif seed_raw == "combined":
-        LOG.warning("BOT_KIND=combined is no longer supported; seeding mode as 'crypto'. "
-                    "Use /reverse and /redirect to switch at runtime.")
-    elif seed_raw == MODE_WELCOME:
-        seed_mode = MODE_WELCOME
+
+async def send_new(bot, user_id, text, reply_markup=None, photo_path=None):
+    """Send a message and delete the previous bot message 5s later."""
+    u = get_user(user_id)
+    old_id = u["last_msg_id"] if u else None
+    try:
+        if photo_path and os.path.exists(photo_path):
+            with open(photo_path, "rb") as f:
+                msg = await bot.send_photo(user_id, f, caption=text,
+                                           parse_mode="HTML", reply_markup=reply_markup)
+        else:
+            msg = await bot.send_message(user_id, text,
+                                         parse_mode="HTML", reply_markup=reply_markup)
+    except TelegramError as e:
+        log.warning("send to %s failed: %s", user_id, e)
+        return None
+
+    set_user(user_id, last_msg_id=msg.message_id)
+    if old_id:
+        asyncio.create_task(_delete_later(bot, user_id, old_id))
+    return msg
+
+def packages_kb(lang):
+    t = TEXTS[lang]
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(t["btn_vip"],  callback_data="pkg:vip")],
+        [InlineKeyboardButton(t["btn_free"], callback_data="pkg:free")],
+    ])
+
+# --------------------------- HANDLERS --------------------------
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    u = ensure_user(update.effective_user.id)
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("🇬🇧 English", callback_data="lang:en"),
+        InlineKeyboardButton("🇸🇦 العربية", callback_data="lang:ar"),
+    ]])
+    await send_new(context.bot, u["user_id"], TEXTS[u["lang"]]["choose_lang"], reply_markup=kb)
+
+async def cb_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    lang = q.data.split(":")[1]
+    uid = q.from_user.id
+    ensure_user(uid)
+    set_user(uid, lang=lang)
+    t = TEXTS[lang]
+
+    await send_new(context.bot, uid, t["welcome"])
+    await asyncio.sleep(1.5)
+    await send_new(context.bot, uid, t["packages"], reply_markup=packages_kb(lang))
+
+async def cb_pkg(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    action = q.data.split(":")[1]
+    uid = q.from_user.id
+    u = ensure_user(uid)
+    t = TEXTS[u["lang"]]
+
+    if action == "free":
+        # start (or keep) their 5-day trial from the moment they actually join
+        if not u["trial_started"]:
+            set_user(uid, trial_started=1,
+                     joined_at=datetime.now(timezone.utc).isoformat(),
+                     status="free")
+        text = t["free"].format(FREE_CHANNEL_LINK=FREE_CHANNEL_LINK, ADMIN=ADMIN_USERNAME)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(t["btn_join"], url=FREE_CHANNEL_LINK)]])
     else:
-        raise SystemExit(f"BOT_KIND={seed_raw!r} is not valid. Set it to 'crypto' or 'welcome', "
-                         f"or leave it unset (defaults to 'crypto').")
+        text = t["vip"].format(ADMIN=ADMIN_USERNAME)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(t["btn_admin"],
+                                                         url=f"https://t.me/{ADMIN_USERNAME}")]])
 
-    if not token:
-        raise SystemExit("BOT_TOKEN is missing or empty.")
+    await send_new(context.bot, uid, text, reply_markup=kb)
 
-    welcome_configured = bool(video and signup.startswith("https://") and name)
-    if seed_mode == MODE_WELCOME and not welcome_configured:
-        raise SystemExit("Welcome mode requires VIDEO_URL, SIGNUP_URL (HTTPS), and WELCOME_NAME.")
-    if not welcome_configured:
-        LOG.warning("VIDEO_URL / SIGNUP_URL / WELCOME_NAME not fully configured; "
-                    "/redirect will fail at runtime until they are set.")
-    if admin_id is None:
-        LOG.warning("ADMIN_ID not set; /reverse and /redirect will be ignored.")
+# --------------------------- REMINDERS -------------------------
+async def _send_reminder(bot, u, idx):
+    t = TEXTS[u["lang"]]
+    title = t["reminders"][idx]
+    text = (f"📢 <b>{title}</b>\n\n"
+            f"{t['result_line']}\n\n"
+            + t["reminder_footer"].format(ADMIN=ADMIN_USERNAME))
+    photo = os.path.join(RESULTS_DIR, f"{idx + 1}.jpg")
+    await send_new(bot, u["user_id"], text, photo_path=photo)
 
-    LOG.info("Starting: seed_mode=%s admin_id=%s welcome_configured=%s",
-             seed_mode, admin_id, welcome_configured)
+async def job_reminders(context: ContextTypes.DEFAULT_TYPE):
+    """Every 4 hours: rotate through the 6 messages."""
+    for u in active_trial_users():
+        joined = datetime.fromisoformat(u["joined_at"])
+        if (datetime.now(timezone.utc) - joined).days >= FREE_DAYS:
+            continue
+        n = len(TEXTS["en"]["reminders"])
+        idx = u["reminder_index"] % n
+        await _send_reminder(context.bot, u, idx)
+        set_user(u["user_id"], reminder_index=idx + 1)
+        await asyncio.sleep(0.1)
 
-    db = os.environ.get("DATABASE_PATH", "bot.sqlite3")
-    os.makedirs(os.path.dirname(os.path.abspath(db)), exist_ok=True)
-    Bot(token, seed_mode, admin_id, db, video, signup, name).run()
+# ----------------------- WARN / EXPIRE -------------------------
+async def _kick_from_channel(bot, user_id):
+    try:
+        await bot.ban_chat_member(FREE_CHANNEL_ID, user_id)
+        await bot.unban_chat_member(FREE_CHANNEL_ID, user_id)   # allow rejoin later
+    except TelegramError as e:
+        log.warning("kick %s failed: %s", user_id, e)
 
+async def job_checks(context: ContextTypes.DEFAULT_TYPE):
+    """Hourly: day-3 warning, day-4 final warning, day-5 removal."""
+    now = datetime.now(timezone.utc)
+    for u in active_trial_users():
+        joined = datetime.fromisoformat(u["joined_at"])
+        days = (now - joined).days
+        t = TEXTS[u["lang"]]
+
+        if days >= FREE_DAYS:
+            await send_new(context.bot, u["user_id"],
+                           t["expired"].format(ADMIN=ADMIN_USERNAME))
+            await _kick_from_channel(context.bot, u["user_id"])
+            set_user(u["user_id"], status="expired")
+        elif days >= 4 and u["warn_stage"] < 4:
+            await send_new(context.bot, u["user_id"],
+                           t["warn4"].format(ADMIN=ADMIN_USERNAME))
+            set_user(u["user_id"], warn_stage=4)
+        elif days >= 3 and u["warn_stage"] < 3:
+            await send_new(context.bot, u["user_id"],
+                           t["warn3"].format(ADMIN=ADMIN_USERNAME))
+            set_user(u["user_id"], warn_stage=3)
+        await asyncio.sleep(0.05)
+
+# ------------------------- ADMIN CMDS --------------------------
+def _is_admin(update):
+    return update.effective_user.id in ADMIN_IDS
+
+def _target_id(update, context):
+    if context.args:
+        return int(context.args[0])
+    if update.message.reply_to_message:
+        return update.message.reply_to_message.from_user.id
+    return None
+
+async def cmd_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update):
+        return
+    uid = _target_id(update, context)
+    if not uid:
+        await update.message.reply_text("Usage: /vip <user_id>  (or reply to the user)")
+        return
+    ensure_user(uid)
+    set_user(uid, status="vip")
+    await update.message.reply_text(f"✅ {uid} is now VIP.")
+    try:
+        await context.bot.send_message(uid, "🎉 Your VIP access is now active. Welcome aboard!")
+    except TelegramError:
+        pass
+
+async def cmd_unvip(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update):
+        return
+    uid = _target_id(update, context)
+    if not uid:
+        await update.message.reply_text("Usage: /unvip <user_id>")
+        return
+    set_user(uid, status="expired")
+    await update.message.reply_text(f"✅ {uid} removed from VIP.")
+
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update):
+        return
+    with db() as con:
+        total = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        trial = con.execute("SELECT COUNT(*) FROM users WHERE status='free' AND trial_started=1").fetchone()[0]
+        vip   = con.execute("SELECT COUNT(*) FROM users WHERE status='vip'").fetchone()[0]
+        exp   = con.execute("SELECT COUNT(*) FROM users WHERE status='expired'").fetchone()[0]
+    await update.message.reply_text(
+        f"👥 Total: {total}\n🆓 In trial: {trial}\n💎 VIP: {vip}\n❌ Expired: {exp}")
+
+async def cmd_testremind(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update):
+        return
+    u = ensure_user(update.effective_user.id)
+    for i in range(len(TEXTS["en"]["reminders"])):
+        await _send_reminder(context.bot, u, i)
+        await asyncio.sleep(2)
+    await update.message.reply_text("✅ Test reminders sent.")
+
+async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(f"Your ID: {update.effective_user.id}")
+
+# ---------------------------- MAIN -----------------------------
+def main():
+    init_db()
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    if app.job_queue is None:
+        raise RuntimeError("Install with: pip install 'python-telegram-bot[job-queue]'")
+
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("vip", cmd_vip))
+    app.add_handler(CommandHandler("unvip", cmd_unvip))
+    app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("testremind", cmd_testremind))
+
+    app.add_handler(CallbackQueryHandler(cb_lang, pattern=r"^lang:"))
+    app.add_handler(CallbackQueryHandler(cb_pkg,  pattern=r"^pkg:"))
+
+    # every 4 hours -> reminder rotation
+    app.job_queue.run_repeating(job_reminders, interval=REMINDER_HOURS * 3600, first=60)
+    # every hour -> day-3 warning / day-4 final / day-5 removal
+    app.job_queue.run_repeating(job_checks, interval=3600, first=120)
+
+    log.info("Bot started.")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
     main()
