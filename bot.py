@@ -27,7 +27,7 @@ if FREE_CHANNEL_ID:
     try:
         FREE_CHANNEL_ID = int(FREE_CHANNEL_ID)
     except ValueError:
-        pass # In case they pass a username instead of an ID
+        pass 
 
 DB_PATH           = "bot.db"
 AUTO_DELETE_SEC   = 5
@@ -52,7 +52,12 @@ log = logging.getLogger(__name__)
 TEXTS = {
     "en": {
         "choose_lang": "Please choose your language / يرجى اختيار اللغة",
-        "welcome": "🚀 <b>Turn your $5 into $879 in just 30 days with our signals!</b>",
+        "intro_messages": [
+            "hi, hello, are you here with me? 👋",
+            "We give you free signals every day for 5 days.",
+            "From the profit you make, use it to buy our VIP package ($30).",
+            "Ready? You can turn $5 into $879 in just 30 days! 🚀"
+        ],
         "packages": ("📌 <b>Please note:</b> our FREE signals are only for <b>5 days</b>, "
                      "while our VIP is for <b>30 days</b>.\n\nSelect a package 👇"),
         "btn_vip": "💳 ($30) Sign me up for VIP",
@@ -84,7 +89,12 @@ TEXTS = {
     },
     "ar": {
         "choose_lang": "يرجى اختيار اللغة / Please choose your language",
-        "welcome": "🚀 <b>حوّل 5$ إلى 879$ خلال 30 يوم فقط بإشاراتنا!</b>",
+        "intro_messages": [
+            "مرحباً، هل أنت معي؟ 👋",
+            "نعطيك إشارات مجانية كل يوم لمدة 5 أيام.",
+            "من الأرباح التي تحققها، استخدمها لشراء باقة VIP الخاصة بنا (30$).",
+            "مستعد؟ يمكنك تحويل 5$ إلى 879$ في 30 يوم فقط! 🚀"
+        ],
         "packages": ("📌 <b>ملاحظة:</b> إشاراتنا المجانية لمدة <b>5 أيام</b> فقط، "
                      "أما VIP فلمدة <b>30 يومًا</b>.\n\nاختر الباقة 👇"),
         "btn_vip": "💳 (30$) اشترك في VIP",
@@ -221,8 +231,12 @@ async def cb_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
     set_user(uid, lang=lang)
     t = TEXTS[lang]
 
-    await send_new(context.bot, uid, t["welcome"])
-    await asyncio.sleep(1.5)
+    # Send the intro messages one by one with a 2-second delay
+    for message in t["intro_messages"]:
+        await send_new(context.bot, uid, message)
+        await asyncio.sleep(2)
+        
+    # Finally, send the package selection message
     await send_new(context.bot, uid, t["packages"], reply_markup=packages_kb(lang))
 
 async def cb_pkg(update: Update, context: ContextTypes.DEFAULT_TYPE):
