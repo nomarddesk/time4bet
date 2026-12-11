@@ -3,7 +3,7 @@ import logging
 import sqlite3
 import asyncio
 from contextlib import contextmanager
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -18,10 +18,19 @@ ADMIN_IDS         = {123456789}                      # your numeric Telegram ID
 FREE_CHANNEL_LINK = "https://t.me/+PQ4JcxcKXBIwMGE0"
 FREE_CHANNEL_ID   = -1001234567890                   # numeric ID of your free channel
 DB_PATH           = "bot.db"
-RESULTS_DIR       = "results"                        # put 1.jpg ... 6.jpg here
 AUTO_DELETE_SEC   = 5
 FREE_DAYS         = 5
 REMINDER_HOURS    = 4
+
+# Converted to Raw GitHub Links so Telegram can send them directly
+RESULTS_URLS = [
+    "https://raw.githubusercontent.com/nomarddesk/time4bet/main/Restored%20photograph%20with%20QR%20code%20and%20UI-2.png",
+    "https://raw.githubusercontent.com/nomarddesk/time4bet/main/Conservatively%20restored%20photo%20of%20a%20data%20screen-5.png",
+    "https://raw.githubusercontent.com/nomarddesk/time4bet/main/Faithfully%20restored%20photograph%20with%20preserved%20details-3.png",
+    "https://raw.githubusercontent.com/nomarddesk/time4bet/main/Restored%20BTCUSDT%20trading%20screen-1.png",
+    "https://raw.githubusercontent.com/nomarddesk/time4bet/main/Restored%20UI%20Photograph%20with%20Preserved%20Details-6.png",
+    "https://raw.githubusercontent.com/nomarddesk/time4bet/main/Restored%20photo%20with%20preserved%20UI%20and%20QR-4.png"
+]
 # ================================================================
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -154,15 +163,15 @@ async def _delete_later(bot, chat_id, message_id, delay=AUTO_DELETE_SEC):
     except TelegramError:
         pass
 
-async def send_new(bot, user_id, text, reply_markup=None, photo_path=None):
+async def send_new(bot, user_id, text, reply_markup=None, photo_url=None):
     """Send a message and delete the previous bot message 5s later."""
     u = get_user(user_id)
     old_id = u["last_msg_id"] if u else None
     try:
-        if photo_path and os.path.exists(photo_path):
-            with open(photo_path, "rb") as f:
-                msg = await bot.send_photo(user_id, f, caption=text,
-                                           parse_mode="HTML", reply_markup=reply_markup)
+        if photo_url:
+            msg = await bot.send_photo(user_id, photo_url,
+                                       caption=text,
+                                       parse_mode="HTML", reply_markup=reply_markup)
         else:
             msg = await bot.send_message(user_id, text,
                                          parse_mode="HTML", reply_markup=reply_markup)
@@ -213,7 +222,6 @@ async def cb_pkg(update: Update, context: ContextTypes.DEFAULT_TYPE):
     t = TEXTS[u["lang"]]
 
     if action == "free":
-        # start (or keep) their 5-day trial from the moment they actually join
         if not u["trial_started"]:
             set_user(uid, trial_started=1,
                      joined_at=datetime.now(timezone.utc).isoformat(),
@@ -234,8 +242,11 @@ async def _send_reminder(bot, u, idx):
     text = (f"📢 <b>{title}</b>\n\n"
             f"{t['result_line']}\n\n"
             + t["reminder_footer"].format(ADMIN=ADMIN_USERNAME))
-    photo = os.path.join(RESULTS_DIR, f"{idx + 1}.jpg")
-    await send_new(bot, u["user_id"], text, photo_path=photo)
+    
+    # Grab the direct URL from our list
+    photo_url = RESULTS_URLS[idx]
+    
+    await send_new(bot, u["user_id"], text, photo_url=photo_url)
 
 async def job_reminders(context: ContextTypes.DEFAULT_TYPE):
     """Every 4 hours: rotate through the 6 messages."""
@@ -342,8 +353,7 @@ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------------------------- MAIN -----------------------------
 def main():
     init_db()
-    os.makedirs(RESULTS_DIR, exist_ok=True)
-
+    
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     if app.job_queue is None:
         raise RuntimeError("Install with: pip install 'python-telegram-bot[job-queue]'")
